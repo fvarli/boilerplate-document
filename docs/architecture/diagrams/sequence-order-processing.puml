@@ -1,0 +1,365 @@
+@startuml Order Processing Flow
+
+!theme plain
+skinparam backgroundColor #FFFFFF
+
+title E-Commerce Order Processing Flow with Payment
+
+actor Customer as customer
+participant "Web App" as webapp #ADD1B2
+participant "API Gateway" as gateway #85BBF0
+participant "Order Service" as order #1168BD
+participant "Product Service" as product #1168BD
+participant "Payment Service" as payment #1168BD
+participant "Inventory Service" as inventory #1168BD
+database "Order DB" as orderdb #23A0DB
+database "Product DB" as productdb #23A0DB
+queue "Message Queue\n(RabbitMQ)" as queue #FF6600
+participant "Notification Worker" as worker #68B5E5
+participant "Email Service\n(SendGrid)" as email #999999
+participant "Payment Gateway\n(Stripe)" as stripe #999999
+
+== Order Creation ==
+
+customer -> webapp: Add items to cart
+activate webapp
+
+customer -> webapp: Click "Checkout"
+
+webapp -> gateway: GET /api/v1/cart/validate
+activate gateway
+gateway -> product: Validate cart items
+activate product
+product -> productdb: SELECT * FROM products\nWHERE id IN (...)
+productdb --> product: Product details
+product -> product: Check prices,\navailability
+product --> gateway: Validation result
+deactivate product
+gateway --> webapp: Cart valid
+deactivate gateway
+
+webapp --> customer: Show checkout page
+
+customer -> webapp: Enter shipping address\n& payment method
+webapp -> gateway: POST /api/v1/orders\n{items, address, payment_method}
+activate gateway
+
+gateway -> order: Create order
+activate order
+
+order -> order: Generate order ID\nORD-2025-001
+
+order -> orderdb: BEGIN TRANSACTION
+activate orderdb
+
+order -> orderdb: INSERT INTO orders\n(id, user_id, status, total)
+orderdb --> order: Order created
+
+order -> orderdb: INSERT INTO order_items\n(order_id, product_id, quantity, price)
+orderdb --> order: Items added
+
+order -> inventory: Reserve inventory
+activate inventory
+inventory -> productdb: BEGIN TRANSACTION
+activate productdb
+
+loop For each item
+    inventory -> productdb: UPDATE products\nSET quantity = quantity - ?\nWHERE id = ? AND quantity >= ?
+    alt Sufficient inventory
+        productdb --> inventory: 1 row updated
+    else Insufficient inventory
+        productdb --> inventory: 0 rows updated
+        inventory -> productdb: ROLLBACK
+        deactivate productdb
+        inventory --> order: Inventory unavailable
+        order -> orderdb: ROLLBACK
+        deactivate orderdb
+        order --> gateway: 409 Conflict:\n"Product X out of stock"
+        deactivate order
+        gateway --> webapp: Order failed
+        deactivate gateway
+        webapp --> customer: Show error message
+        deactivate webapp
+        stop
+    end
+end
+
+inventory -> productdb: COMMIT
+deactivate productdb
+inventory --> order: Inventory reserved
+deactivate inventory
+
+order -> orderdb: UPDATE orders\nSET status = 'pending_payment'
+orderdb --> order: OK
+
+order -> orderdb: COMMIT
+deactivate orderdb
+
+order --> gateway: Order created:\n{id, status, total}
+deactivate order
+gateway --> webapp: 201 Created
+deactivate gateway
+
+webapp --> customer: Show order confirmation
+
+== Payment Processing ==
+
+customer -> webapp: Click "Pay Now"
+activate webapp
+
+webapp -> gateway: POST /api/v1/payments\n{order_id, payment_method}
+activate gateway
+
+gateway -> payment: Process payment
+activate payment
+
+payment -> orderdb: SELECT * FROM orders\nWHERE id = ?
+orderdb --> payment: Order details
+
+payment -> payment: Validate order status\n(must be 'pending_payment')
+
+payment -> stripe: Create Payment Intent
+activate stripe
+stripe -> stripe: Validate payment method
+stripe --> payment: Payment Intent created\n{id, client_secret}
+deactivate stripe
+
+payment -> orderdb: INSERT INTO payments\n(order_id, stripe_intent_id, status)
+orderdb --> payment: Payment record created
+
+payment --> gateway: {client_secret}
+deactivate payment
+gateway --> webapp: Payment intent ready
+deactivate gateway
+
+webapp -> stripe: Confirm payment\n(Stripe.js)
+activate stripe
+
+stripe -> stripe: Process payment
+note right: 3D Secure authentication\nif required
+
+alt Payment successful
+    stripe -> payment: Webhook:\npayment_intent.succeeded
+    activate payment
+
+    payment -> orderdb: BEGIN TRANSACTION
+    activate orderdb
+
+    payment -> orderdb: UPDATE payments\nSET status = 'succeeded',\npaid_at = NOW()
+    orderdb --> payment: OK
+
+    payment -> orderdb: UPDATE orders\nSET status = 'confirmed',\nconfirmed_at = NOW()
+    orderdb --> payment: OK
+
+    payment -> orderdb: COMMIT
+    deactivate orderdb
+
+    payment -> queue: Publish event:\norder.confirmed
+    activate queue
+    note right: Event payload:\n{\n  event: 'order.confirmed',\n  order_id: 'ORD-2025-001',\n  customer_email: 'user@example.com'\n}
+    queue --> payment: Published
+    deactivate queue
+
+    payment --> stripe: Webhook OK (200)
+    deactivate payment
+
+    stripe --> webapp: Payment confirmed
+    webapp --> customer: "Payment successful!"
+    deactivate webapp
+
+else Payment failed
+    stripe -> payment: Webhook:\npayment_intent.payment_failed
+    activate payment
+
+    payment -> orderdb: BEGIN TRANSACTION
+    activate orderdb
+
+    payment -> orderdb: UPDATE payments\nSET status = 'failed',\nfailure_reason = ?
+    orderdb --> payment: OK
+
+    payment -> orderdb: UPDATE orders\nSET status = 'payment_failed'
+    orderdb --> payment: OK
+
+    payment -> orderdb: COMMIT
+    deactivate orderdb
+
+    payment -> inventory: Release inventory
+    activate inventory
+    inventory -> productdb: UPDATE products\nSET quantity = quantity + ?
+    productdb --> inventory: Inventory released
+    deactivate inventory
+
+    payment -> queue: Publish event:\npayment.failed
+    activate queue
+    queue --> payment: Published
+    deactivate queue
+
+    payment --> stripe: Webhook OK
+    deactivate payment
+
+    stripe --> webapp: Payment failed:\n{error}
+    webapp --> customer: "Payment failed. Please try again."
+    deactivate webapp
+end
+
+deactivate stripe
+
+== Background Processing (Async) ==
+
+queue -> worker: Consume event:\norder.confirmed
+activate worker
+
+worker -> email: Send order confirmation
+activate email
+email -> email: Render email template
+email -> customer: Email: "Order confirmed!"
+deactivate email
+
+worker -> worker: Generate invoice PDF
+
+worker -> email: Send invoice
+activate email
+email -> customer: Email with PDF attachment
+deactivate email
+
+worker --> queue: ACK message
+deactivate worker
+
+== Order Fulfillment ==
+
+...Time passes...
+
+note over order: Warehouse picks & packs order
+
+participant "Fulfillment Service" as fulfillment #68B5E5
+
+fulfillment -> gateway: PATCH /api/v1/orders/{id}/ship\n{tracking_number}
+activate gateway
+
+gateway -> order: Update order status
+activate order
+
+order -> orderdb: UPDATE orders\nSET status = 'shipped',\ntracking_number = ?,\nshipped_at = NOW()
+orderdb --> order: OK
+
+order -> queue: Publish event:\norder.shipped
+activate queue
+queue --> order: Published
+deactivate queue
+
+order --> gateway: Order updated
+deactivate order
+gateway --> fulfillment: 200 OK
+deactivate gateway
+
+queue -> worker: Consume event:\norder.shipped
+activate worker
+
+worker -> email: Send shipping notification
+activate email
+email -> customer: Email: "Your order has shipped!\nTracking: 1Z999..."
+deactivate email
+
+worker --> queue: ACK
+deactivate worker
+
+...Days later...
+
+note over customer: Package delivered
+
+fulfillment -> gateway: PATCH /api/v1/orders/{id}/deliver
+activate gateway
+gateway -> order: Mark delivered
+activate order
+order -> orderdb: UPDATE orders\nSET status = 'delivered',\ndelivered_at = NOW()
+orderdb --> order: OK
+order -> queue: Publish: order.delivered
+queue --> order: OK
+order --> gateway: OK
+deactivate order
+gateway --> fulfillment: OK
+deactivate gateway
+
+queue -> worker: Consume: order.delivered
+activate worker
+worker -> email: Send delivery confirmation\n+ request review
+activate email
+email -> customer: Email: "Delivered! Rate your purchase"
+deactivate email
+worker --> queue: ACK
+deactivate worker
+
+== Order Cancellation (Before Shipping) ==
+
+customer -> webapp: Click "Cancel Order"
+activate webapp
+
+webapp -> gateway: POST /api/v1/orders/{id}/cancel
+activate gateway
+
+gateway -> order: Cancel order
+activate order
+
+order -> orderdb: SELECT status FROM orders\nWHERE id = ?
+orderdb --> order: status = 'confirmed'
+
+alt Order can be cancelled (not shipped)
+    order -> orderdb: BEGIN TRANSACTION
+    activate orderdb
+
+    order -> orderdb: UPDATE orders\nSET status = 'cancelled',\ncancelled_at = NOW()
+    orderdb --> order: OK
+
+    order -> orderdb: COMMIT
+    deactivate orderdb
+
+    order -> payment: Initiate refund
+    activate payment
+
+    payment -> stripe: Create refund
+    activate stripe
+    stripe -> stripe: Process refund
+    stripe --> payment: Refund created
+    deactivate stripe
+
+    payment -> orderdb: INSERT INTO refunds\n(payment_id, amount, status)
+    orderdb --> payment: OK
+
+    payment --> order: Refund initiated
+    deactivate payment
+
+    order -> inventory: Release inventory
+    activate inventory
+    inventory -> productdb: UPDATE products\nSET quantity = quantity + ?
+    productdb --> inventory: OK
+    deactivate inventory
+
+    order -> queue: Publish: order.cancelled
+    activate queue
+    queue --> order: OK
+    deactivate queue
+
+    order --> gateway: Order cancelled
+    gateway --> webapp: 200 OK
+    webapp --> customer: "Order cancelled.\nRefund in 5-7 days"
+
+else Order already shipped
+    order --> gateway: 400 Bad Request:\n"Cannot cancel shipped order"
+    gateway --> webapp: Cancellation failed
+    webapp --> customer: "Order already shipped.\nContact support for return."
+end
+
+deactivate order
+deactivate gateway
+deactivate webapp
+
+queue -> worker: Consume: order.cancelled
+activate worker
+worker -> email: Send cancellation confirmation
+activate email
+email -> customer: Email: "Order cancelled\nRefund: $99.99"
+deactivate email
+worker --> queue: ACK
+deactivate worker
+
+@enduml

@@ -1,0 +1,242 @@
+@startuml User Authentication Flow
+
+!theme plain
+skinparam backgroundColor #FFFFFF
+skinparam sequenceMessageAlign center
+
+title User Authentication Flow (OAuth 2.0 + JWT)
+
+actor User as user
+participant "Web App" as webapp #ADD1B2
+participant "API Gateway" as gateway #85BBF0
+participant "Auth Service" as auth #1168BD
+participant "User Service" as userservice #1168BD
+database "PostgreSQL" as db #23A0DB
+database "Redis Cache" as redis #DC382D
+participant "Identity Provider\n(Auth0/Okta)" as idp #999999
+
+== Registration Flow ==
+
+user -> webapp: Click "Sign Up"
+activate webapp
+
+webapp -> gateway: POST /api/v1/auth/register\n{email, password, name}
+activate gateway
+
+gateway -> auth: Validate & Register User
+activate auth
+
+auth -> auth: Validate email format
+auth -> auth: Check password strength
+
+auth -> userservice: Check if email exists
+activate userservice
+userservice -> db: SELECT * FROM users\nWHERE email = ?
+db --> userservice: No rows
+userservice --> auth: Email available
+deactivate userservice
+
+auth -> auth: Hash password (bcrypt)
+note right: Salt rounds: 10\nCost: ~100ms
+
+auth -> userservice: Create user record
+activate userservice
+userservice -> db: INSERT INTO users\n(email, password_hash, name)
+db --> userservice: User created (ID: 123)
+userservice --> auth: User object
+deactivate userservice
+
+auth -> auth: Generate JWT tokens
+note right
+  Access Token (1h):
+  - user_id
+  - email
+  - roles
+
+  Refresh Token (30d):
+  - user_id
+  - session_id
+end note
+
+auth -> redis: Store refresh token\nKEY: refresh:session_123\nTTL: 30 days
+redis --> auth: OK
+
+auth --> gateway: {accessToken, refreshToken, user}
+deactivate auth
+
+gateway --> webapp: 201 Created
+deactivate gateway
+
+webapp -> webapp: Store tokens in localStorage
+webapp --> user: Redirect to Dashboard
+deactivate webapp
+
+== Login Flow ==
+
+user -> webapp: Enter credentials
+activate webapp
+
+webapp -> gateway: POST /api/v1/auth/login\n{email, password}
+activate gateway
+
+gateway -> auth: Authenticate
+activate auth
+
+auth -> userservice: Get user by email
+activate userservice
+userservice -> db: SELECT * FROM users\nWHERE email = ?
+db --> userservice: User record
+userservice --> auth: User object
+deactivate userservice
+
+auth -> auth: Verify password
+note right: bcrypt.compare(\n  password,\n  user.password_hash\n)
+
+alt Password valid
+    auth -> auth: Generate JWT tokens
+    auth -> redis: Store refresh token
+    redis --> auth: OK
+
+    auth -> redis: Store session metadata
+    note right: Session info:\n- IP address\n- User agent\n- Login timestamp
+    redis --> auth: OK
+
+    auth --> gateway: {accessToken, refreshToken, user}
+    gateway --> webapp: 200 OK
+    webapp -> webapp: Store tokens
+    webapp --> user: Show Dashboard
+else Password invalid
+    auth --> gateway: 401 Unauthorized
+    gateway --> webapp: Authentication failed
+    webapp --> user: "Invalid credentials"
+end
+
+deactivate auth
+deactivate gateway
+deactivate webapp
+
+== OAuth 2.0 Login (SSO) ==
+
+user -> webapp: Click "Login with Google"
+activate webapp
+
+webapp -> idp: Redirect to OAuth provider
+activate idp
+idp -> user: Show consent screen
+user -> idp: Grant permission
+idp --> webapp: Redirect with auth code
+deactivate idp
+
+webapp -> gateway: POST /api/v1/auth/oauth/callback\n{code, provider: 'google'}
+activate gateway
+
+gateway -> auth: Exchange code for tokens
+activate auth
+
+auth -> idp: Exchange auth code
+activate idp
+idp -> idp: Validate code
+idp --> auth: {access_token, id_token, email}
+deactivate idp
+
+auth -> auth: Verify ID token signature
+
+auth -> userservice: Find or create user
+activate userservice
+userservice -> db: SELECT * FROM users\nWHERE email = ? AND provider = ?
+alt User exists
+    db --> userservice: User record
+else User not found
+    userservice -> db: INSERT INTO users\n(email, provider, provider_id)
+    db --> userservice: New user created
+end
+userservice --> auth: User object
+deactivate userservice
+
+auth -> auth: Generate our JWT tokens
+auth -> redis: Store session
+redis --> auth: OK
+
+auth --> gateway: {accessToken, refreshToken, user}
+deactivate auth
+gateway --> webapp: 200 OK
+deactivate gateway
+
+webapp -> webapp: Store tokens
+webapp --> user: Show Dashboard
+deactivate webapp
+
+== Token Refresh Flow ==
+
+user -> webapp: Access protected resource
+activate webapp
+
+webapp -> webapp: Check if access token expired
+note right: JWT expiry check:\nexp < Date.now()
+
+alt Access token expired
+    webapp -> gateway: POST /api/v1/auth/refresh\n{refreshToken}
+    activate gateway
+
+    gateway -> auth: Refresh tokens
+    activate auth
+
+    auth -> redis: Validate refresh token\nGET refresh:session_123
+    alt Refresh token valid
+        redis --> auth: Session data
+
+        auth -> auth: Generate new access token
+        auth -> redis: Update session timestamp
+        redis --> auth: OK
+
+        auth --> gateway: {accessToken}
+        gateway --> webapp: 200 OK
+
+        webapp -> webapp: Update stored access token
+        webapp -> gateway: Retry original request\nwith new access token
+        gateway --> webapp: 200 OK with data
+    else Refresh token invalid/expired
+        redis --> auth: null
+        auth --> gateway: 401 Unauthorized
+        gateway --> webapp: Token expired
+        webapp --> user: Redirect to login
+    end
+
+    deactivate auth
+    deactivate gateway
+else Access token valid
+    webapp -> gateway: GET /api/v1/resource\nAuthorization: Bearer {accessToken}
+    gateway --> webapp: 200 OK with data
+end
+
+webapp --> user: Display content
+deactivate webapp
+
+== Logout Flow ==
+
+user -> webapp: Click "Logout"
+activate webapp
+
+webapp -> gateway: POST /api/v1/auth/logout\n{refreshToken}
+activate gateway
+
+gateway -> auth: Invalidate session
+activate auth
+
+auth -> redis: Delete refresh token\nDEL refresh:session_123
+redis --> auth: OK
+
+auth -> redis: Add access token to blacklist\nKEY: blacklist:token_xyz\nTTL: remaining token lifetime
+redis --> auth: OK
+
+auth --> gateway: 200 OK
+deactivate auth
+
+gateway --> webapp: Logged out
+deactivate gateway
+
+webapp -> webapp: Clear tokens from localStorage
+webapp --> user: Redirect to home page
+deactivate webapp
+
+@enduml

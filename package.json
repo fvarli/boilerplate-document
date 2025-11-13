@@ -1,0 +1,41 @@
+{
+  "name": "documentation-boilerplate",
+  "version": "1.0.0",
+  "description": "All-in-One Documentation Suite - Comprehensive boilerplate for project documentation including interactive website, architecture diagrams, API reference, and markdown templates",
+  "main": "index.php",
+  "scripts": {
+    "start": "php -S localhost:8000",
+    "serve": "npx http-server -p 8000",
+    "diagrams": "plantuml docs/architecture/diagrams/*.puml",
+    "diagrams:watch": "plantuml -watch docs/architecture/diagrams/",
+    "build": "echo 'No build step required - static files ready to deploy'",
+    "deploy:netlify": "netlify deploy --prod",
+    "deploy:vercel": "vercel --prod"
+  },
+  "keywords": [
+    "documentation",
+    "docs",
+    "boilerplate",
+    "template",
+    "api-documentation",
+    "architecture",
+    "c4-model",
+    "adr",
+    "plantuml",
+    "wcag",
+    "accessible",
+    "responsive"
+  ],
+  "author": "Your Name <your.email@example.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yourusername/documentation-boilerplate.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yourusername/documentation-boilerplate/issues"
+  },
+  "homepage": "https://github.com/yourusername/documentation-boilerplate#readme",
+  "devDependencies": {},
+  "dependencies": {}
+}
